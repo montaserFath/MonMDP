@@ -1,0 +1,30 @@
+# PPO (Stable-Baselines3) for Mon-MDPs, src/ppo_mon.py. Select with: python run_plants_env.py agent=ppo
+algo: ppo
+ppo:
+  lr: 3e-4
+  n_steps: 2048         # env steps per env per rollout (on-policy batch = n_steps * n_envs)
+  batch_size: 64        # PPO minibatch
+  n_epochs: 10          # passes over each rollout
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2
+  ent_coef: 0.01        # entropy bonus: the only exploration (no epsilon)
+  vf_coef: 0.5
+  max_grad_norm: 0.5
+  n_envs: 1             # 1: the reward-change period counts the same env steps as for DQN
+  kernel_size_0: 5      # CNN body = the Q-network's (src/network.py CNN)
+  kernel_size_1: 3
+  stride_0: 1
+  stride_1: 1
+  rm_epochs: 5          # reward-model passes over the rollout's observed transitions
+  rm_batch_size: 128
+  device: "cuda:0"
+reward_model:           # src/reward.py RewardNet, as in q_learning.yaml
+  r0: 0
+  lr: 1e-4
+  kernel_size_0: 5
+  kernel_size_1: 3
+  stride_0: 1
+  stride_1: 1
+  flatten: True         # the agent's own cell only (the CNN variant crashes in RewardNet.inference on tensors)
+  device: "cuda:0"
