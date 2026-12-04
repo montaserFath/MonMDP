@@ -1,6 +1,15 @@
-"""PPO (Stable-Baselines3) for Mon-MDPs: the plant-watering env with a binary monitor, optionally a RewardSchedule.
+"""PPO (Stable-Baselines3) for Mon-MDPs: the plant-watering env with any monitor (binary, room, ...), optionally a
+RewardSchedule.
 
-The env reward is only observed when the monitor is on. Unobserved rewards are filled in with a reward model
+Generic over the monitor, read from its spaces:
+- monitor actions: the policy is one categorical over n_mdp * n_mon joint actions (index = mdp + n_mdp * monitor, as
+  the DQN agent): 12 for the binary monitor (on / off), 6 for the room monitor (a single no-op monitor action).
+- monitor state: fed to the networks only if it carries information (monitor observation Discrete(n) with n > 1, e.g.
+  the room monitor: 1 = the agent is in the monitored room). Its one-hot is appended to the CNN features before the
+  512-unit layer, as the DQN MonRoomCNN does. The binary monitor's default observation is Discrete(1) (empty), so
+  its networks see obs["mdp"] only, as the DQN MonQCNN.
+
+The env reward is only observed when the monitor observes it (NaN otherwise). Unobserved rewards are filled in with a reward model
 (src/reward.py RewardNet) fit on the observed transitions of the current rollout only (no replay buffer):
 
 1. During the rollout the env adapter returns monitor reward + true env reward if observed, else + 0 (placeholder),
@@ -10,9 +19,9 @@ The env reward is only observed when the monitor is on. Unobserved rewards are f
    step (adding keeps the monitor reward and SB3's truncation bootstrap term), and returns / advantages are
    recomputed. Observed steps keep their true reward (the DQN critic replaces those with predictions too).
 
-The policy is one categorical over the 12 joint actions (6 env x 2 monitor, index = mdp + 6 * monitor, as the
-DQN agent), on the same CNN body as the Q-network, so `policy_network_<seed>` (obs -> 12 logits) has the layout of
-`q_network_<seed>` and the plasticity tools apply unchanged. Logs use the MonExperiment formats:
+The networks use the Q-network's CNN body, so without a monitor state `policy_network_<seed>` (obs -> joint-action
+logits) is an nn.Sequential with the layout of `q_network_<seed>` and the plasticity tools apply unchanged; with a
+monitor state it is a MonObsNet (forward(obs, monitor_obs=None), monitor state 0 if not given). Logs use the MonExperiment formats:
 training_episode_stats_<seed>.npz, training_joint_reward_<seed>.npy, evaluation_joint_reward_<seed>.npy,
 checkpoints_<k>/ every `testing_frequency` env steps.
 """
@@ -46,8 +55,10 @@ class MonJointActionAdapter(gym.Wrapper):
     """Mon-MDP env (dict obs / action / reward) -> single-agent env SB3 can train on.
 
     action:      Discrete(n_mdp * n_mon), joint index i -> {"mdp": i % n_mdp, "monitor": i // n_mdp}
-    observation: obs["mdp"] only (as the DQN Q-network), as float32 Box(0, 1): the env declares uint8 but emits
-                 floats, and SB3 would treat a uint8 (C, H, W) Box as an image and divide it by 255.
+                 (n_mon = 1, e.g. the room monitor: the policy only picks env actions)
+    observation: obs["mdp"] as float32 Box(0, 1): the env declares uint8 but emits floats, and SB3 would treat a
+                 uint8 (C, H, W) Box as an image and divide it by 255. If the monitor observation is Discrete(n),
+                 n > 1: Dict({"mdp": that Box, "monitor": Discrete(n)}) (SB3 one-hot encodes "monitor").
     reward:      monitor reward + (true env reward if the monitor was on, else 0: filled in later by the reward model)
     info:        + reward_observed, mon_reward, mdp_action, mon_action (mdp_reward = true env reward, task_idx,
                  n_changes come from the wrappers below)
@@ -58,7 +69,18 @@ class MonJointActionAdapter(gym.Wrapper):
         self.n_mdp = env.action_space["mdp"].n
         self.n_mon = env.action_space["monitor"].n
         self.action_space = spaces.Discrete(self.n_mdp * self.n_mon)
-        self.observation_space = spaces.Box(0.0, 1.0, env.observation_space["mdp"].shape, np.float32)
+        mdp_space = spaces.Box(0.0, 1.0, env.observation_space["mdp"].shape, np.float32)
+        mon_space = env.observation_space["monitor"]
+        if not isinstance(mon_space, spaces.Discrete):
+            raise NotImplementedError(f"monitor observation {mon_space}: only Discrete monitor states are supported")
+        self.n_mon_obs = int(mon_space.n)
+        self.use_monitor_obs = self.n_mon_obs > 1
+        self.observation_space = (spaces.Dict({"mdp": mdp_space, "monitor": spaces.Discrete(self.n_mon_obs)})
+                                  if self.use_monitor_obs else mdp_space)
+
+    def _obs(self, obs):
+        mdp = np.asarray(obs["mdp"], dtype=np.float32)
+        return {"mdp": mdp, "monitor": int(obs["monitor"])} if self.use_monitor_obs else mdp
 
     def joint_to_dict(self, i: int) -> dict:
         i = int(i)
@@ -66,7 +88,7 @@ class MonJointActionAdapter(gym.Wrapper):
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
-        return np.asarray(obs["mdp"], dtype=np.float32), info
+        return self._obs(obs), info
 
     def step(self, action):
         act = self.joint_to_dict(action)
@@ -75,16 +97,21 @@ class MonJointActionAdapter(gym.Wrapper):
         r = float(reward["monitor"]) + (float(reward["mdp"]) if observed else 0.0)
         info = {**info, "reward_observed": observed, "mon_reward": float(reward["monitor"]),
                 "mdp_action": act["mdp"], "mon_action": act["monitor"]}
-        return np.asarray(obs["mdp"], dtype=np.float32), r, terminated, truncated, info
+        return self._obs(obs), r, terminated, truncated, info
 
 
 class MonCNNExtractor(BaseFeaturesExtractor):
-    """The Q-network's CNN body (src/network.py CNN without its last Linear): shared by the policy and value heads"""
+    """The Q-network's CNN body (src/network.py CNN without its last Linear): shared by the policy and value heads.
+    With a Dict observation the one-hot monitor state is appended to the conv features before the Linear layer
+    (src/network.py CNN with add_monitor_obs)"""
 
-    def __init__(self, observation_space: spaces.Box, kernel_size_0: int = 5, kernel_size_1: int = 3,
+    def __init__(self, observation_space: spaces.Space, kernel_size_0: int = 5, kernel_size_1: int = 3,
                  stride_0: int = 1, stride_1: int = 1, output_channels: int = 64, features_dim: int = 512):
         super().__init__(observation_space, features_dim)
-        c, h, _ = observation_space.shape
+        self.with_monitor = isinstance(observation_space, spaces.Dict)
+        mdp_space = observation_space["mdp"] if self.with_monitor else observation_space
+        self.n_mon_obs = int(observation_space["monitor"].n) if self.with_monitor else 0
+        c, h, _ = mdp_space.shape
         out_0 = (h - kernel_size_0) // stride_0 + 1
         out_1 = (out_0 - kernel_size_1) // stride_1 + 1
         self.net = torch.nn.Sequential(
@@ -93,12 +120,33 @@ class MonCNNExtractor(BaseFeaturesExtractor):
             torch.nn.Conv2d(32, output_channels, kernel_size_1, stride=stride_1),
             torch.nn.ReLU(),
             torch.nn.Flatten(),
-            torch.nn.Linear(out_1 * out_1 * output_channels, features_dim),
+            torch.nn.Linear(out_1 * out_1 * output_channels + self.n_mon_obs, features_dim),
             torch.nn.ReLU(),
         )
 
-    def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.net(obs)
+    def forward(self, obs) -> torch.Tensor:
+        if not self.with_monitor:
+            return self.net(obs)
+        mdp = obs["mdp"]  # SB3 one-hots the monitor state: (N, n) in rollouts, (N, 1, n) in training minibatches
+        return self.net[5:](torch.cat((self.net[:5](mdp), obs["monitor"].float().reshape(len(mdp), -1)), 1))
+
+
+class MonObsNet(torch.nn.Module):
+    """Stand-alone policy / value network with a monitor state: `model` = CNN body + head (the extractor layout),
+    forward(obs, monitor_obs) with monitor_obs a one-hot (N, n) or indices (N,) / (N, 1); None = monitor state 0"""
+
+    def __init__(self, body, head, n_mon_obs: int):
+        super().__init__()
+        self.model = torch.nn.Sequential(*body, head)
+        self.n_mon_obs = n_mon_obs
+
+    def forward(self, obs: torch.Tensor, monitor_obs=None) -> torch.Tensor:
+        if monitor_obs is None:
+            monitor_obs = torch.zeros(len(obs), dtype=torch.long, device=obs.device)
+        monitor_obs = torch.as_tensor(monitor_obs, device=obs.device)
+        if monitor_obs.dim() == 1 or monitor_obs.shape[-1] != self.n_mon_obs:
+            monitor_obs = torch.nn.functional.one_hot(monitor_obs.long().reshape(-1), self.n_mon_obs)
+        return self.model[5:](torch.cat((self.model[:5](obs), monitor_obs.float()), 1))
 
 
 class RewardModelCallback(BaseCallback):
@@ -144,16 +192,17 @@ class RewardModelCallback(BaseCallback):
         device = self.rm._device
         mdp_act = (buf.actions[..., 0].astype(np.int64) % self.n_mdp)  # (n_steps, n_envs)
         seen = self.observed
+        mdp_obs = buf.observations["mdp"] if isinstance(buf.observations, dict) else buf.observations
         loss = float("nan")
         if seen.any():
-            obs = torch.as_tensor(buf.observations[seen], dtype=torch.float32, device=device)
+            obs = torch.as_tensor(mdp_obs[seen], dtype=torch.float32, device=device)
             act = torch.as_tensor(mdp_act[seen], device=device).unsqueeze(1)
             rew = torch.as_tensor(self.true_reward[seen], device=device).unsqueeze(1)
             loss = self._fit(obs, act, rew)
         unseen = ~seen
         imputed = float("nan")
         if unseen.any():
-            obs = torch.as_tensor(buf.observations[unseen], dtype=torch.float32, device=device)
+            obs = torch.as_tensor(mdp_obs[unseen], dtype=torch.float32, device=device)
             act = torch.as_tensor(mdp_act[unseen], device=device).unsqueeze(1)
             with torch.no_grad():
                 r_hat = self.rm(obs).gather(1, act).squeeze(1).cpu().numpy()
@@ -169,12 +218,16 @@ class RewardModelCallback(BaseCallback):
 
 
 def actor_critic_networks(policy) -> tuple:
-    """(policy logits network, value network) as stand-alone CPU nn.Sequential, layout of `q_network_<seed>`"""
-    body = list(copy.deepcopy(policy.features_extractor.net))
-    pi = torch.nn.Sequential(*body, copy.deepcopy(policy.action_net)).cpu()
-    body = list(copy.deepcopy(policy.features_extractor.net))
-    v = torch.nn.Sequential(*body, copy.deepcopy(policy.value_net)).cpu()
-    return pi, v
+    """(policy logits network, value network) as stand-alone CPU networks: nn.Sequential with the layout of
+    `q_network_<seed>`, or MonObsNet if the networks also see the monitor state"""
+    ext = policy.features_extractor
+    nets = []
+    for head in (policy.action_net, policy.value_net):
+        body = list(copy.deepcopy(ext.net))
+        net = (MonObsNet(body, copy.deepcopy(head), ext.n_mon_obs) if ext.with_monitor
+               else torch.nn.Sequential(*body, copy.deepcopy(head)))
+        nets.append(net.cpu())
+    return tuple(nets)
 
 
 class MonLogCallback(BaseCallback):
@@ -290,8 +343,9 @@ def train_ppo(cfg, make_env, train_dir: str) -> None:
 
     vec_env = DummyVecEnv([lambda: MonJointActionAdapter(make_env(cfg)) for _ in range(int(p.n_envs))])
     eval_env = MonJointActionAdapter(make_env(cfg))
+    policy_cls = "MultiInputPolicy" if isinstance(vec_env.observation_space, spaces.Dict) else "MlpPolicy"
     model = PPO(
-        "MlpPolicy", vec_env, learning_rate=float(p.lr), n_steps=int(p.n_steps), batch_size=int(p.batch_size),
+        policy_cls, vec_env, learning_rate=float(p.lr), n_steps=int(p.n_steps), batch_size=int(p.batch_size),
         n_epochs=int(p.n_epochs), gamma=float(p.gamma), gae_lambda=float(p.gae_lambda), clip_range=float(p.clip_range),
         ent_coef=float(p.ent_coef), vf_coef=float(p.vf_coef), max_grad_norm=float(p.max_grad_norm),
         policy_kwargs=dict(features_extractor_class=MonCNNExtractor, net_arch=[], normalize_images=False,

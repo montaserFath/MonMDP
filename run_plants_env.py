@@ -108,8 +108,6 @@ def run_monitor(cfg: DictConfig) -> None:
     os.makedirs(train_dir, exist_ok=True)
 
     if algo == "ppo":
-        if cfg.monitor.id == "RoomMonitor":
-            raise NotImplementedError("PPO uses obs['mdp'] only; the room monitor needs the monitor obs (DQN only)")
         from src.ppo_mon import train_ppo  # stable-baselines3 is only needed for PPO
 
         train_ppo(cfg, make_env, train_dir)
